@@ -12,10 +12,11 @@
 #include <android/sensor.h>
 #include <android/looper.h>
 
-#define SAVE_LEN        500     // 2.5 сек @ 200 Гц (300 окно + 200 дозапись после триггера)
-#define WIN_LEN         300     // 1.5 сек (окно инференса)
-#define POST_LEN        200     // 1.0 сек дозаписи после команды 'C' от Python
-#define STRIDE          50      // 0.25 сек шаг проверки гейта
+#define SAMPLE_PERIOD_US 10000  // целевой период 100 Гц (10 000 мкс)
+#define SAVE_LEN        250     // 2.5 сек @ 100 Гц (150 окно + 100 дозапись после триггера)
+#define WIN_LEN         150     // 1.5 сек (окно инференса)
+#define POST_LEN        100     // 1.0 сек дозаписи после команды 'C'
+#define STRIDE          25      // 0.25 сек шаг проверки гейта (Amp25)
 
 #define AMP_THRESHOLD   7.0f
 #define GYR_ENE_THR     0.50f
@@ -39,7 +40,7 @@ typedef struct {
 } Sample;
 
 typedef struct {
-    float amp50;
+    float amp_fresh;
     float gyr_ene;
     Sample samples[WIN_LEN];
 } WindowPayload;
@@ -55,15 +56,26 @@ static int since_gate = 0;
 
 static pthread_mutex_t out_mtx = PTHREAD_MUTEX_INITIALIZER;
 
+static int stdout_broken(void) {
+    struct pollfd pfd = { .fd = STDOUT_FILENO, .events = 0, .revents = 0 };
+    if (poll(&pfd, 1, 0) > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+        return 1;
+    }
+    return 0;
+}
+
 static void send_packet(uint32_t type, const void* payload, uint32_t size) {
     MsgHeader hdr = { PKT_MAGIC, type, size };
     pthread_mutex_lock(&out_mtx);
-    fwrite(&hdr, sizeof(hdr), 1, stdout);
-    if (size > 0 && payload != NULL) {
-        fwrite(payload, 1, size, stdout);
+    size_t ok = fwrite(&hdr, sizeof(hdr), 1, stdout);
+    if (ok == 1 && size > 0 && payload != NULL) {
+        if (fwrite(payload, 1, size, stdout) != size) ok = 0;
     }
-    fflush(stdout);
+    if (ok == 1 && fflush(stdout) != 0) ok = 0;
     pthread_mutex_unlock(&out_mtx);
+    if (!ok) {
+        _exit(0); // Python закрыл пайп — выходим без зомби
+    }
 }
 
 static void ring_push(const Sample* s) {
@@ -74,10 +86,10 @@ static void ring_push(const Sample* s) {
     }
 }
 
-static int check_gate(float* out_amp50, float* out_gyr_ene) {
+static int check_gate(float* out_amp, float* out_gyr_ene) {
     if (ring_count < WIN_LEN) return 0;
 
-    // 1. Размах акселерометра по последним STRIDE (50) точкам
+    // 1. Размах акселерометра по последним STRIDE (25) точкам = 0.25 с
     float min_a[3] = {1e30f, 1e30f, 1e30f};
     float max_a[3] = {-1e30f, -1e30f, -1e30f};
     for (int k = 1; k <= STRIDE; k++) {
@@ -88,13 +100,13 @@ static int check_gate(float* out_amp50, float* out_gyr_ene) {
             if (a[c] > max_a[c]) max_a[c] = a[c];
         }
     }
-    float amp50 = max_a[0] - min_a[0];
-    if (max_a[1] - min_a[1] > amp50) amp50 = max_a[1] - min_a[1];
-    if (max_a[2] - min_a[2] > amp50) amp50 = max_a[2] - min_a[2];
-    *out_amp50 = amp50;
-    if (amp50 < AMP_THRESHOLD) return 0;
+    float amp_fresh = max_a[0] - min_a[0];
+    if (max_a[1] - min_a[1] > amp_fresh) amp_fresh = max_a[1] - min_a[1];
+    if (max_a[2] - min_a[2] > amp_fresh) amp_fresh = max_a[2] - min_a[2];
+    *out_amp = amp_fresh;
+    if (amp_fresh < AMP_THRESHOLD) return 0;
 
-    // 2. Дисперсия (живость сенсоров) и gyr_energy по последним WIN_LEN (300) точкам
+    // 2. Живость сенсоров и gyr_energy по окну WIN_LEN (150)
     double sum_a[3] = {0}, sum_a2[3] = {0};
     double sum_g[3] = {0}, sum_g2[3] = {0};
     double sum_gn = 0.0, sum_gn2 = 0.0;
@@ -136,9 +148,9 @@ static int check_gate(float* out_amp50, float* out_gyr_ene) {
     return (gyr_ene >= GYR_ENE_THR) ? 1 : 0;
 }
 
-static void emit_window(float amp50, float gyr_ene) {
+static void emit_window(float amp_fresh, float gyr_ene) {
     WindowPayload wp;
-    wp.amp50 = amp50;
+    wp.amp_fresh = amp_fresh;
     wp.gyr_ene = gyr_ene;
     int start = (ring_head - WIN_LEN + SAVE_LEN) % SAVE_LEN;
     for (int i = 0; i < WIN_LEN; i++) {
@@ -147,7 +159,7 @@ static void emit_window(float amp50, float gyr_ene) {
     send_packet(MSG_WINDOW, &wp, (uint32_t)sizeof(wp));
 }
 
-static void emit_capture_500(void) {
+static void emit_capture(void) {
     Sample cap[SAVE_LEN];
     int n = ring_count;
     int start = (ring_head - n + SAVE_LEN) % SAVE_LEN;
@@ -176,13 +188,13 @@ static void* input_thread_func(void* arg) {
 
     struct input_event ev;
     while (1) {
-        if (poll(fds, num_fds, -1) > 0) {
+        if (poll(fds, num_fds, 1000) > 0) {
             for (int i = 0; i < num_fds; i++) {
                 if (fds[i].revents & POLLIN) {
                     while (read(fds[i].fd, &ev, sizeof(ev)) > 0) {
                         if (ev.type == EV_KEY && ev.value == 1) {
                             if (ev.code == KEY_VOLUMEUP) {
-                                uint32_t code = 0u; // FALSE POSITIVE
+                                uint32_t code = 0u; // UNDO / FALSE POSITIVE
                                 send_packet(MSG_BUTTON, &code, sizeof(code));
                             } else if (ev.code == KEY_VOLUMEDOWN) {
                                 uint32_t code = 1u; // TRUE POSITIVE
@@ -205,7 +217,11 @@ int main(int argc, char** argv) {
 
     const ASensor* accel = ASensorManager_getDefaultSensor(sm, ASENSOR_TYPE_ACCELEROMETER);
     const ASensor* gyro  = ASensorManager_getDefaultSensor(sm, ASENSOR_TYPE_GYROSCOPE);
-    if (!accel || !gyro) return 1;
+    if (!accel || !gyro) {
+        fprintf(stderr, "[daemon 100Hz] ERR: accel=%p gyro=%p (нет физического датчика!)\n",
+                (const void*)accel, (const void*)gyro);
+        return 1;
+    }
 
     if (feedback_enabled) {
         int flags = fcntl(STDIN_FILENO, F_GETFL, 0);
@@ -221,16 +237,27 @@ int main(int argc, char** argv) {
 
     ASensorEventQueue_enableSensor(queue, accel);
     ASensorEventQueue_enableSensor(queue, gyro);
-    ASensorEventQueue_setEventRate(queue, accel, 5000); // 200 Гц (5000 мкс)
-    ASensorEventQueue_setEventRate(queue, gyro,  5000);
+    ASensorEventQueue_setEventRate(queue, accel, SAMPLE_PERIOD_US);
+    ASensorEventQueue_setEventRate(queue, gyro,  SAMPLE_PERIOD_US);
 
     float last_gx = 0.0f, last_gy = 0.0f, last_gz = 0.0f;
     int capture_countdown = -1;
 
+    // Адаптивный делитель: ~100-104 Гц идут 1-в-1 без пилы,
+    // навязанные Android >= 140 Гц усредняются целыми пачками (2x для 200 Гц, 4x для 400 Гц).
+    int64_t prev_raw_ts = 0;
+    double ema_dt_us = (double)SAMPLE_PERIOD_US;
+    double acc_sx = 0.0, acc_sy = 0.0, acc_sz = 0.0;
+    double gyr_sx = 0.0, gyr_sy = 0.0, gyr_sz = 0.0;
+    int acc_cnt = 0;
+
+    int64_t stat_t0 = 0;
+    int stat_acc = 0, stat_gyr = 0, stat_out = 0, stat_printed = 0;
+
     while (1) {
         int ident, events;
         void* data;
-        while ((ident = ALooper_pollOnce(-1, NULL, &events, &data)) >= 0) {
+        while ((ident = ALooper_pollOnce(1000, NULL, &events, &data)) >= 0) {
             if (ident == 1) {
                 ASensorEvent event;
                 while (ASensorEventQueue_getEvents(queue, &event, 1) > 0) {
@@ -238,30 +265,85 @@ int main(int argc, char** argv) {
                         last_gx = event.data[0];
                         last_gy = event.data[1];
                         last_gz = event.data[2];
+                        if (stat_t0 != 0) stat_gyr++;
                     } else if (event.type == ASENSOR_TYPE_ACCELEROMETER) {
+                        int64_t ts_us = (int64_t)(event.timestamp / 1000LL);
+                        if (stat_t0 == 0) stat_t0 = ts_us;
+                        stat_acc++;
+
+                        int64_t dt_us = (prev_raw_ts > 0) ? (ts_us - prev_raw_ts) : SAMPLE_PERIOD_US;
+                        prev_raw_ts = ts_us;
+                        if (dt_us > 100 && dt_us < 100000) {
+                            ema_dt_us = 0.85 * ema_dt_us + 0.15 * (double)dt_us;
+                        } else if (dt_us >= 100000) {
+                            acc_sx = acc_sy = acc_sz = 0.0;
+                            gyr_sx = gyr_sy = gyr_sz = 0.0;
+                            acc_cnt = 0;
+                        }
+
+                        int decim = 1;
+                        if (ema_dt_us < 7200.0) {
+                            decim = (int)llround((double)SAMPLE_PERIOD_US / ema_dt_us);
+                            if (decim < 2) decim = 2;
+                            if (decim > 8) decim = 8;
+                        }
+
+                        acc_sx += event.data[0];
+                        acc_sy += event.data[1];
+                        acc_sz += event.data[2];
+                        gyr_sx += last_gx;
+                        gyr_sy += last_gy;
+                        gyr_sz += last_gz;
+                        acc_cnt++;
+
+                        if (acc_cnt < decim) {
+                            continue;
+                        }
+
                         Sample s = {
-                            .ts_us = (int64_t)(event.timestamp / 1000LL),
-                            .ax = event.data[0],
-                            .ay = event.data[1],
-                            .az = event.data[2],
-                            .gx = last_gx,
-                            .gy = last_gy,
-                            .gz = last_gz
+                            .ts_us = ts_us,
+                            .ax = (float)(acc_sx / acc_cnt),
+                            .ay = (float)(acc_sy / acc_cnt),
+                            .az = (float)(acc_sz / acc_cnt),
+                            .gx = (float)(gyr_sx / acc_cnt),
+                            .gy = (float)(gyr_sy / acc_cnt),
+                            .gz = (float)(gyr_sz / acc_cnt)
                         };
+                        acc_sx = acc_sy = acc_sz = 0.0;
+                        gyr_sx = gyr_sy = gyr_sz = 0.0;
+                        acc_cnt = 0;
+
+                        stat_out++;
+                        if (!stat_printed && stat_out == 101) {
+                            double sec = (double)(ts_us - stat_t0) / 1e6;
+                            if (sec > 0.0) {
+                                fprintf(stderr,
+                                    "[daemon 100Hz] raw_acc=%.1f Hz | raw_gyr=%.1f Hz | decim=%d -> out=%.1f Hz\n",
+                                    (double)(stat_acc - 1) / sec,
+                                    (double)stat_gyr / sec,
+                                    decim,
+                                    (double)(stat_out - 1) / sec);
+                            }
+                            stat_printed = 1;
+                        }
+
+                        if ((stat_out & 63) == 0 && stdout_broken()) {
+                            return 0;
+                        }
+
                         ring_push(&s);
 
-                        // Проверяем неблокирующую команду 'C' от Python (дозапись +200 точек)
                         if (feedback_enabled) {
                             char cmd;
                             while (read(STDIN_FILENO, &cmd, 1) > 0) {
-                                if (cmd == 'C') {
+                                if (cmd == 'C' && capture_countdown < 0) {
                                     capture_countdown = POST_LEN;
                                 }
                             }
                             if (capture_countdown > 0) {
                                 capture_countdown--;
                                 if (capture_countdown == 0) {
-                                    emit_capture_500();
+                                    emit_capture();
                                     capture_countdown = -1;
                                 }
                             }
@@ -270,14 +352,17 @@ int main(int argc, char** argv) {
                         since_gate++;
                         if (since_gate >= STRIDE) {
                             since_gate = 0;
-                            float amp50 = 0.0f, gyr_ene = 0.0f;
-                            if (check_gate(&amp50, &gyr_ene)) {
-                                emit_window(amp50, gyr_ene);
+                            float amp_fresh = 0.0f, gyr_ene = 0.0f;
+                            if (check_gate(&amp_fresh, &gyr_ene)) {
+                                emit_window(amp_fresh, gyr_ene);
                             }
                         }
                     }
                 }
             }
+        }
+        if (stdout_broken()) {
+            return 0;
         }
     }
     return 0;

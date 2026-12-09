@@ -1,8 +1,8 @@
 import numpy as np
 
 
-def normalize_window_6x300(x_6x300: np.ndarray) -> np.ndarray:
-    x = np.asarray(x_6x300, dtype=np.float32)
+def normalize_window_6xL(x_6xL: np.ndarray) -> np.ndarray:
+    x = np.asarray(x_6xL, dtype=np.float32)
     mean = x.mean(axis=1, keepdims=True)
     std = x.std(axis=1, keepdims=True)
     std = np.where(std < 1e-6, 1.0, std)
@@ -48,9 +48,9 @@ class FusedEdgeCNNv7NumPy:
     def __init__(self, wd: dict):
         self.wd = wd
 
-    def predict_proba_single(self, x_norm_6x300: np.ndarray) -> np.ndarray:
+    def predict_proba_single(self, x_norm: np.ndarray) -> np.ndarray:
         d = self.wd
-        h = _conv1d_np(x_norm_6x300, d['w1'], d['b1'], int(d['s1']), int(d['p1']))
+        h = _conv1d_np(x_norm, d['w1'], d['b1'], int(d['s1']), int(d['p1']))
         h = np.maximum(h, 0.0)
         h = _maxpool1d_np(h, int(d['mp1_k']), int(d['mp1_s']))
 
@@ -70,6 +70,9 @@ class FusedEnsemblePredictor:
     def __init__(self, npz_path: str, threshold: float = 0.84, early_exit_threshold: float | None = None):
         npz = np.load(npz_path)
         n_models = int(npz['n_models'])
+        self.expected_win = int(npz['window_size']) if 'window_size' in npz else 150
+        self.sample_rate_hz = int(npz['sample_rate_hz']) if 'sample_rate_hz' in npz else 100
+
         self.members = []
         keys = [
             'w1', 'b1', 's1', 'p1', 'mp1_k', 'mp1_s',
@@ -88,11 +91,19 @@ class FusedEnsemblePredictor:
         self.ee_step1 = max(0.0, self.n_models * self.ee_target - (self.n_models - 1))
         self.ee_step2 = max(0.0, self.n_models * self.ee_target - max(0, self.n_models - 2))
 
-    def predict_window(self, raw_window_300x6: np.ndarray, use_early_exit: bool = True):
-        arr = np.asarray(raw_window_300x6, dtype=np.float32)
-        x_6x300 = arr.T if arr.shape == (300, 6) else arr
-        x_norm = normalize_window_6x300(x_6x300)
+    def predict_window(self, raw_window: np.ndarray, use_early_exit: bool = True):
+        arr = np.asarray(raw_window, dtype=np.float32)
+        if arr.shape == (self.expected_win, 6):
+            x_6xL = arr.T
+        elif arr.shape == (6, self.expected_win):
+            x_6xL = arr
+        else:
+            raise ValueError(
+                f"Ожидалось окно ({self.expected_win}, 6) или (6, {self.expected_win}) "
+                f"под {self.sample_rate_hz} Гц, получено {arr.shape}"
+            )
 
+        x_norm = normalize_window_6xL(x_6xL)
         acc = np.zeros(self.num_classes, dtype=np.float32)
         for idx, member in enumerate(self.members):
             acc += member.predict_proba_single(x_norm)

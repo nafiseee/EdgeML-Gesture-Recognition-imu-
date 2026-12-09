@@ -9,47 +9,51 @@ import numpy as np
 
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 OUTPUTS_DIR = os.path.abspath(os.path.join(CURRENT_DIR, '..', 'outputs'))
-if CURRENT_DIR not in sys.path:
-    sys.path.insert(0, CURRENT_DIR)
-if OUTPUTS_DIR not in sys.path:
-    sys.path.insert(0, OUTPUTS_DIR)
+MODEL_DIR   = os.path.join(OUTPUTS_DIR, 'ens3_v7_100Hz')
 
-from model_math import FusedEnsemblePredictor
+for p_dir in (CURRENT_DIR, OUTPUTS_DIR, MODEL_DIR):
+    if p_dir not in sys.path:
+        sys.path.insert(0, p_dir)
 
-# Основные параметры
-FEEDBACK_MODE        = False  # False: рабочий режим; True: разметка Vol Down (TP) / Vol Up (FP) + 500 кадров
+from model_math_100hz import FusedEnsemblePredictor
+
+# Основные параметры (100 Гц)
+TARGET_HZ            = 100
+WIN_LEN              = 150    # 1.5 сек @ 100 Гц
+SAVE_LEN             = 250    # 2.5 сек @ 100 Гц (150 окно + 100 хвост)
+
+FEEDBACK_MODE        = False  # False: рабочий режим; True: разметка Vol Down (TP) / Vol Up (FP) + 250 кадров
 CONF_THRESHOLD       = 0.84   # порог срабатывания для классов 1..4
 
 # Сбор пограничных окон [MINING_LOW_THR, CONF_THRESHOLD)
-# При включении порог Early Exit снижается до MINING_LOW_THR
 SHADOW_MINING        = False
 MINING_LOW_THR       = 0.45
-MINING_SETTLE_SEC    = 1.5    # задержка перед сохранением, чтобы не писать начало реального жеста
-MINING_POST_TRIG_SEC = 2.5    # пауза после срабатывания, чтобы не захватывать хвост жеста
+MINING_SETTLE_SEC    = 1.5
+MINING_POST_TRIG_SEC = 2.5
 MINING_COOLDOWN_SEC  = 3.0
 MINING_MAX_FILES     = 300
 SHOW_MINED_LOG       = True
 
 # Служебные настройки
-SHOW_REJECTED_GATE   = False
+SHOW_REJECTED_GATE   = True
 CHECK_SCREEN_AWAKE   = True
 COOLDOWN_SEC         = 1.5
 FEEDBACK_TIMEOUT_SEC = 30.0
 CAPTURE_WAIT_MAX_SEC = 2.5
 
-WEIGHTS_PATH   = os.path.join(OUTPUTS_DIR, 'ens3_v7', 'edge_cnn_v7_ens3_fused.npz')
-BIN_PATH       = os.path.abspath(os.path.join(CURRENT_DIR, '..', 'daemon', 'sensor_daemon'))
-SAVE_DIR       = os.path.abspath(os.path.join(CURRENT_DIR, '..', 'datasets', 'phone_logs'))
-BORDERLINE_DIR = os.path.abspath(os.path.join(CURRENT_DIR, '..', 'datasets', 'borderline_logs'))
+WEIGHTS_PATH   = os.path.join(MODEL_DIR, 'edge_cnn_v7_100hz_ens3_fused.npz')
+BIN_PATH       = os.path.abspath(os.path.join(CURRENT_DIR, '..', 'daemon', 'sensor_daemon_100hz'))
+BIN_NAME       = os.path.basename(BIN_PATH)
+SAVE_DIR       = os.path.abspath(os.path.join(CURRENT_DIR, '..', 'datasets', 'phone_logs_100hz'))
+BORDERLINE_DIR = os.path.abspath(os.path.join(CURRENT_DIR, '..', 'datasets', 'borderline_logs_100hz'))
 
-PKT_MAGIC   = 0x45444745
-MSG_WINDOW  = 1
-MSG_CAPTURE = 2
-MSG_BUTTON  = 3
-WIN_LEN     = 300
-
-SAMPLE_DTYPE = np.dtype([('ts_us', '<i8'), ('vals', '<f4', (6,))])
+PKT_MAGIC        = 0x45444745
+MSG_WINDOW       = 1
+MSG_CAPTURE      = 2
+MSG_BUTTON       = 3
+SAMPLE_DTYPE     = np.dtype([('ts_us', '<i8'), ('vals', '<f4', (6,))])
 assert SAMPLE_DTYPE.itemsize == 32
+EXPECTED_WIN_BYTES = 8 + WIN_LEN * SAMPLE_DTYPE.itemsize  # 4808 байт
 
 C_BOLD   = '\033[1m'
 C_GREEN  = '\033[92m'
@@ -101,9 +105,9 @@ def send_macrodroid_intent(cls_id: int, conf: float):
 
 
 def print_trigger_card(cls_id: int, conf: float, probs: np.ndarray, n_ran: int, n_total: int,
-                       inf_ms: float, amp50: float, gyr_ene: float, hz: float, gap_ms: float):
+                       inf_ms: float, amp25: float, gyr_ene: float, hz: float, gap_ms: float):
     t_str = datetime.now().strftime('%H:%M:%S.%f')[:-3]
-    hz_col = C_GREEN if (185.0 <= hz <= 215.0 and gap_ms < 35.0) else C_YELLOW
+    hz_col = C_GREEN if (90.0 <= hz <= 110.0 and gap_ms < 45.0) else C_YELLOW
     bar_w = 18
 
     print(f"\n{C_CYAN}{'=' * 46}{C_RESET}")
@@ -111,7 +115,7 @@ def print_trigger_card(cls_id: int, conf: float, probs: np.ndarray, n_ran: int, 
           f"Conf: {C_BOLD}{conf*100:5.1f}%{C_RESET} ({n_ran}/{n_total})")
     print(f"Inf: {C_BOLD}{inf_ms:4.1f} ms{C_RESET} | "
           f"IMU: {hz_col}{hz:5.1f} Hz (gap {gap_ms:2.0f} ms){C_RESET}")
-    print(f"Gate: Amp50={amp50:4.1f} | GyrE={gyr_ene:.2f} | Thr={CONF_THRESHOLD:.2f}")
+    print(f"Gate: Amp25={amp25:4.1f} | GyrE={gyr_ene:.2f} | Thr={CONF_THRESHOLD:.2f}")
     print(f"{C_GRAY}{'-' * 46}{C_RESET}")
 
     for c_i, p in enumerate(probs):
@@ -141,7 +145,7 @@ def save_feedback_npz(ev: dict, is_tp: bool) -> str:
     hz, _ = calc_imu_stats(ts_us)
     stamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
     tag = 'TP' if is_tp else 'FP'
-    fname = f"{tag}_cls{ev['cls_id']}_{len(data)}pt_{stamp}.npz"
+    fname = f"{tag}_cls{ev['cls_id']}_{len(data)}pt_100hz_{stamp}.npz"
     fpath = os.path.join(SAVE_DIR, fname)
 
     np.savez_compressed(
@@ -149,14 +153,15 @@ def save_feedback_npz(ev: dict, is_tp: bool) -> str:
         data=data.astype(np.float32),
         ts_us=ts_us.astype(np.int64),
         trigger_idx=np.int32(trigger_idx),
+        sample_rate_hz=np.int32(TARGET_HZ),
         cls=np.int32(ev['cls_id']),
         is_tp=np.bool_(is_tp),
         needs_review=np.bool_(False),
-        source='feedback',
+        source='feedback_100hz',
         conf=np.float32(ev['conf']),
         probs=ev['probs'].astype(np.float32),
         threshold=np.float32(CONF_THRESHOLD),
-        amp50=np.float32(ev['amp50']),
+        amp25=np.float32(ev['amp25']),
         gyr_ene=np.float32(ev['gyr_ene']),
         hz=np.float32(hz),
     )
@@ -169,7 +174,7 @@ def save_borderline_npz(ev: dict) -> str:
     hz, _ = calc_imu_stats(ts_us)
     stamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
     pct = int(round(ev['conf'] * 100.0))
-    fname = f"MINE_cls{ev['cls_id']}_p{pct:02d}_{stamp}.npz"
+    fname = f"MINE_cls{ev['cls_id']}_p{pct:02d}_100hz_{stamp}.npz"
     fpath = os.path.join(BORDERLINE_DIR, fname)
 
     np.savez_compressed(
@@ -177,15 +182,16 @@ def save_borderline_npz(ev: dict) -> str:
         data=data.astype(np.float32),
         ts_us=ts_us.astype(np.int64),
         trigger_idx=np.int32(len(data)),
+        sample_rate_hz=np.int32(TARGET_HZ),
         cls=np.int32(ev['cls_id']),
         is_tp=np.bool_(False),
         needs_review=np.bool_(True),
-        source='borderline_mine',
+        source='borderline_mine_100hz',
         conf=np.float32(ev['conf']),
         probs=ev['probs'].astype(np.float32),
         threshold=np.float32(CONF_THRESHOLD),
         mining_low_thr=np.float32(MINING_LOW_THR),
-        amp50=np.float32(ev['amp50']),
+        amp25=np.float32(ev['amp25']),
         gyr_ene=np.float32(ev['gyr_ene']),
         hz=np.float32(hz),
     )
@@ -210,6 +216,10 @@ def main():
     if SHADOW_MINING:
         os.makedirs(BORDERLINE_DIR, exist_ok=True)
 
+    if not os.path.isfile(BIN_PATH):
+        print(f"{C_RED}[ERR] Binary not found: {BIN_PATH}{C_RESET}")
+        sys.exit(1)
+
     ee_target = min(CONF_THRESHOLD, MINING_LOW_THR) if SHADOW_MINING else CONF_THRESHOLD
     try:
         predictor = FusedEnsemblePredictor(
@@ -221,19 +231,27 @@ def main():
         print(f"{C_RED}[ERR] Failed to load weights {WEIGHTS_PATH}: {e}{C_RESET}")
         sys.exit(1)
 
+    if predictor.expected_win != WIN_LEN or predictor.sample_rate_hz != TARGET_HZ:
+        print(
+            f"{C_RED}[ERR] Weights mismatch: npz expects {predictor.sample_rate_hz} Hz / "
+            f"win={predictor.expected_win}, script expects {TARGET_HZ} Hz / win={WIN_LEN}.{C_RESET}"
+        )
+        sys.exit(1)
+
     mined_dir_count = (
         len([f for f in os.listdir(BORDERLINE_DIR) if f.endswith('.npz')])
         if SHADOW_MINING else 0
     )
 
-    mode_str = f"{C_YELLOW}FEEDBACK (500pt + Vol Down/Up){C_RESET}" if FEEDBACK_MODE else f"{C_GREEN}WORK{C_RESET}"
+    mode_str = f"{C_YELLOW}FEEDBACK ({SAVE_LEN}pt + Vol Down/Up){C_RESET}" if FEEDBACK_MODE else f"{C_GREEN}WORK{C_RESET}"
     mine_str = (
         f"{C_CYAN}ON [{MINING_LOW_THR:.2f}..{CONF_THRESHOLD:.2f}) | "
         f"{mined_dir_count}/{MINING_MAX_FILES}{C_RESET}"
         if SHADOW_MINING else f"{C_GRAY}OFF{C_RESET}"
     )
 
-    print(f"\n{C_BOLD}=== EDGE GESTURE (C-GATE + 3x v7) ==={C_RESET}")
+    print(f"\n{C_BOLD}=== EDGE GESTURE 100Hz (C-GATE + 3x v7) ==={C_RESET}")
+    print(f"Daemon:    {BIN_NAME} (win={WIN_LEN}, stride=25)")
     print(f"Mode:      {mode_str}")
     print(f"Threshold: {C_BOLD}{CONF_THRESHOLD:.2f}{C_RESET} | "
           f"EarlyExit: m1<{predictor.ee_step1:.2f}, m1+m2<{predictor.ee_step2:.2f}")
@@ -242,7 +260,7 @@ def main():
         print(f"FB dir:    {SAVE_DIR}")
     if SHADOW_MINING:
         print(f"Mine dir:  {BORDERLINE_DIR}")
-    print(f"{C_GRAY}Waiting for C-gate (Amp50>=7.0, GyrE>=0.50)...{C_RESET}\n")
+    print(f"{C_GRAY}Waiting for C-gate (Amp25>=7.0, GyrE>=0.50)...{C_RESET}\n")
 
     subprocess.Popen(['termux-wake-lock'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -293,7 +311,7 @@ def main():
             t_str = datetime.now().strftime('%H:%M:%S')
             print(
                 f"{C_GRAY}[{t_str}] [MINE] cls {ev['cls_id']} ({ev['conf']*100:4.1f}%) | "
-                f"Amp50={ev['amp50']:4.1f} GyrE={ev['gyr_ene']:.2f} | "
+                f"Amp25={ev['amp25']:4.1f} GyrE={ev['gyr_ene']:.2f} | "
                 f"{mined_dir_count}/{MINING_MAX_FILES} -> {fn}{C_RESET}"
             )
 
@@ -303,7 +321,7 @@ def main():
 
             if pending is not None:
                 if pending['user_is_tp'] is not None and (now - pending['t0']) >= CAPTURE_WAIT_MAX_SEC:
-                    print(f"{C_YELLOW}[WARN] 500pt tail timeout, saving 300pt window.{C_RESET}")
+                    print(f"{C_YELLOW}[WARN] {SAVE_LEN}pt tail timeout, saving {WIN_LEN}pt window.{C_RESET}")
                     finalize_pending(pending['user_is_tp'])
                 elif now >= pending['deadline']:
                     print(f"{C_GRAY}[{datetime.now().strftime('%H:%M:%S')}] Feedback timeout ({FEEDBACK_TIMEOUT_SEC:.0f}s).{C_RESET}")
@@ -319,7 +337,7 @@ def main():
 
             hdr_raw = read_exact_fd(out_fd, 12)
             if hdr_raw is None:
-                print(f"{C_RED}[ERR] sensor_daemon exited.{C_RESET}")
+                print(f"{C_RED}[ERR] {BIN_NAME} exited.{C_RESET}")
                 break
 
             magic, msg_type, payload_size = struct.unpack('<III', hdr_raw)
@@ -329,7 +347,7 @@ def main():
 
             payload = read_exact_fd(out_fd, payload_size) if payload_size > 0 else b''
             if payload is None:
-                print(f"{C_RED}[ERR] Truncated packet from sensor_daemon.{C_RESET}")
+                print(f"{C_RED}[ERR] Truncated packet from {BIN_NAME}.{C_RESET}")
                 break
 
             now = time.monotonic()
@@ -341,7 +359,7 @@ def main():
                     finalize_pending(is_tp)
                 else:
                     pending['user_is_tp'] = is_tp
-                    print(f"{C_GRAY}  button={'TP' if is_tp else 'FP'}, waiting for 500pt tail...{C_RESET}")
+                    print(f"{C_GRAY}  button={'TP' if is_tp else 'FP'}, waiting for {SAVE_LEN}pt tail...{C_RESET}")
                 continue
 
             if msg_type == MSG_CAPTURE and pending is not None:
@@ -355,26 +373,32 @@ def main():
                 continue
 
             if msg_type == MSG_WINDOW:
+                if payload_size != EXPECTED_WIN_BYTES:
+                    print(
+                        f"{C_RED}[ERR] Window payload size mismatch: got {payload_size} B, "
+                        f"expected {EXPECTED_WIN_BYTES} B (WIN_LEN={WIN_LEN}).{C_RESET}"
+                    )
+                    break
+
                 if pending is not None or (now - last_trigger_ts) < COOLDOWN_SEC:
                     continue
 
-                amp50, gyr_ene = struct.unpack_from('<ff', payload, 0)
+                amp25, gyr_ene = struct.unpack_from('<ff', payload, 0)
                 samples = np.frombuffer(payload, dtype=SAMPLE_DTYPE, offset=8)
                 ts_us = samples['ts_us'].copy()
-                win_300 = samples['vals'].copy()
+                win_150 = samples['vals'].copy()
 
                 t0 = time.perf_counter()
-                cls_id, conf, probs, n_ran = predictor.predict_window(win_300, use_early_exit=True)
+                cls_id, conf, probs, n_ran = predictor.predict_window(win_150, use_early_exit=True)
                 inf_ms = (time.perf_counter() - t0) * 1000.0
 
                 if cls_id != 0 and conf >= CONF_THRESHOLD:
-                    # Отменяем отложенный майнинг, если окно переросло в подтверждённый жест
                     pending_mine = None
                     if not is_screen_awake():
                         continue
 
                     hz, gap_ms = calc_imu_stats(ts_us)
-                    print_trigger_card(cls_id, conf, probs, n_ran, predictor.n_models, inf_ms, amp50, gyr_ene, hz, gap_ms)
+                    print_trigger_card(cls_id, conf, probs, n_ran, predictor.n_models, inf_ms, amp25, gyr_ene, hz, gap_ms)
                     send_macrodroid_intent(cls_id, conf)
                     last_trigger_ts = now
 
@@ -388,9 +412,9 @@ def main():
                             'cls_id': cls_id,
                             'conf': conf,
                             'probs': probs,
-                            'amp50': amp50,
+                            'amp25': amp25,
                             'gyr_ene': gyr_ene,
-                            'win_data': win_300,
+                            'win_data': win_150,
                             'win_ts_us': ts_us,
                             'cap_data': None,
                             'cap_ts_us': None,
@@ -416,21 +440,20 @@ def main():
                                 'cls_id': best_g_cls,
                                 'conf': best_g_conf,
                                 'probs': probs.copy(),
-                                'amp50': amp50,
+                                'amp25': amp25,
                                 'gyr_ene': gyr_ene,
-                                'win_data': win_300,
+                                'win_data': win_150,
                                 'win_ts_us': ts_us,
                                 'deadline': now + MINING_SETTLE_SEC,
                             }
                         elif best_g_conf > pending_mine['conf']:
-                            # В рамках одного движения оставляем только пиковое окно
                             pending_mine.update({
                                 'cls_id': best_g_cls,
                                 'conf': best_g_conf,
                                 'probs': probs.copy(),
-                                'amp50': amp50,
+                                'amp25': amp25,
                                 'gyr_ene': gyr_ene,
-                                'win_data': win_300,
+                                'win_data': win_150,
                                 'win_ts_us': ts_us,
                             })
 
@@ -443,7 +466,7 @@ def main():
         print(f"\n{C_RED}[EXIT] Stopping...{C_RESET}")
     finally:
         p.terminate()
-        subprocess.run(['su', '-c', 'killall sensor_daemon'], capture_output=True)
+        subprocess.run(['su', '-c', f'killall {BIN_NAME}'], capture_output=True)
         subprocess.Popen(['termux-wake-unlock'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
